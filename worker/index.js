@@ -102,7 +102,21 @@ export default {
           body: JSON.stringify(body),
         });
       }
-      res = await env.ROOM.getByName(env.PROJECT_ID || "room").fetch(req);
+      let room = env.PROJECT_ID || "room";
+      if (address.pathname.startsWith("/r/")) {
+        const match = /^\/r\/([0-9a-f]{32})\.([\w-]{43})(?=\/)/.exec(
+          address.pathname,
+        );
+        if (!paired || !match) fail(404, "Invalid room address");
+        // Reject arbitrary room paths before allocating storage.
+        const { proof } = await pairing(
+          env.RELAY_CODE.trim(),
+          address.origin + "/r/" + match[1],
+        );
+        if (proof !== match[2]) fail(404, "Invalid room address");
+        room = match[0];
+      }
+      res = await env.ROOM.getByName(room).fetch(req);
     } catch (e) {
       res = error(e);
     }
@@ -186,10 +200,15 @@ export class Project {
     return json({ id, name, role: roles[role] || "invite", token: key });
   }
   async route(req, digest, body) {
+    const url = new URL(req.url);
+    const prefix = url.pathname.match(/^\/r\/[^/]+(?=\/)/)?.[0] || "";
+    if (prefix) url.pathname = url.pathname.slice(prefix.length);
     if (!this.env.OWNER_HASH) {
-      const url = new URL(req.url);
       let info = this.rows("SELECT * FROM room WHERE id=1")[0];
-      const { token } = await pairing(this.env.RELAY_CODE.trim(), url.origin);
+      const { token } = await pairing(
+        this.env.RELAY_CODE.trim(),
+        url.origin + prefix,
+      );
       const ownerHash = await hash(token);
 
       if (info && info.origin !== url.origin)
@@ -225,7 +244,7 @@ export class Project {
             "SELECT id,name,role FROM members WHERE keyhash=?",
             digest,
           )[0];
-    const routePath = new URL(req.url).pathname;
+    const routePath = url.pathname;
     // Invite tokens only grant enrollment, never direct context or MCP access.
     if (me && [4, 5].includes(me.role)) {
       if (req.method === "GET" && routePath === "/invitation")
@@ -240,7 +259,7 @@ export class Project {
     if (!me || !core.allowed(me.role, 0))
       fail(401, "Invalid or revoked project key");
     await this.signingIdentity();
-    const url = new URL(req.url);
+    const canCreateRooms = me.role === 3 && !prefix && !this.env.OWNER_HASH;
     const route = req.method + " " + url.pathname;
     if (url.pathname === "/mcp") {
       if (me.role === 3) fail(403, "Create a separate agent key");
@@ -293,6 +312,17 @@ export class Project {
       }
       return json(result);
     }
+    if (route === "POST /rooms") {
+      if (!canCreateRooms) fail(403, "Deployment owner required");
+      if (typeof body?.id !== "string" || !/^([a-f0-9]{32})$/.test(body.id))
+        fail(400, "Invalid room ID");
+      const code = this.env.RELAY_CODE.trim();
+      const path = "/r/" + body.id;
+      const { proof } = await pairing(code, url.origin + path);
+      const child = path + "." + proof;
+      const { token } = await pairing(code, url.origin + child);
+      return json({ path: child, token });
+    }
     if (route === "POST /agents") {
       if (this.rows("SELECT 1 FROM agents WHERE id=?", me.id).length)
         fail(403, "Member access required");
@@ -302,6 +332,7 @@ export class Project {
       return json({
         id: PROJECT_ID,
         memoryVersion: 2,
+        canCreateRooms,
         name: PROJECT_NAME,
         key: this.env.PUBLIC_KEY,
         me: { ...me, role: roles[me.role] },

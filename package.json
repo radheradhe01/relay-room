@@ -5,7 +5,7 @@
   "cloudflare": {
     "bindings": {
       "RELAY_CODE": {
-        "description": "Paste your private room code from Relay."
+        "description": "Paste the code Relay copied. Choose Deploy, then Visit to open your room."
       }
     }
   },
