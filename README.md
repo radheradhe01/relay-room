@@ -6,4 +6,6 @@ This template deploys one Cloudflare Worker and a SQLite Durable Object in your 
 
 Keep the code private. Never commit it or put it in a URL. The example file deliberately leaves it empty. Use a different code and Worker name for each new room. Keep the original Worker address and secret on updates.
 
+Version 2 adds compact MCP reads, ranked local search, live change notices, revocable agent keys and conflict checks for named topics. To upgrade, update the source of your existing deployment. Preserve the Worker name, RELAY_CODE, Durable Object binding, class and migration history. The first request indexes old entries. Reopen the room in Relay and reconnect clients if prompted.
+
 The included WASM module is built from core/lib.rs for wasm32-unknown-unknown with rustc 1.93.0. The application uses no runtime npm dependencies.

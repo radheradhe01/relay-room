@@ -9,6 +9,8 @@ import {
   kinds,
   roles,
 } from "../web/protocol.js";
+import { brief, migrate, retrieve } from "./memory.js";
+import { Updates } from "./live.js";
 import { rpc } from "./mcp.js";
 const relayOrigin = "https://relay-rooms-1iy.pages.dev";
 const core = new WebAssembly.Instance(wasm).exports;
@@ -83,8 +85,9 @@ export default {
       if (req.method === "OPTIONS") {
         headers.set(
           "Access-Control-Allow-Headers",
-          "Authorization,Content-Type,If-None-Match,MCP-Protocol-Version",
+          "Authorization,Content-Type,If-None-Match,MCP-Protocol-Version,Mcp-Session-Id,Last-Event-ID",
         );
+        headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id");
         headers.set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
         return new Response(null, { status: 204, headers });
       }
@@ -104,7 +107,9 @@ export default {
       res = error(e);
     }
     if (res.status === 401) headers.set("WWW-Authenticate", "Bearer");
-    if (res.status === 405) headers.set("Allow", "POST");
+    if (res.status === 405) headers.set("Allow", "POST, GET, DELETE");
+    if (res.headers.has("Mcp-Session-Id"))
+      headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id");
     return new Response(res.body, {
       status: res.status,
       headers: [...res.headers, ...headers],
@@ -114,6 +119,7 @@ export default {
 
 export class Project {
   constructor(ctx, env) {
+    this.live = new Updates();
     this.ctx = ctx;
     this.env = { ...env };
     this.sql = ctx.storage.sql;
@@ -123,6 +129,7 @@ export class Project {
  CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, public TEXT, private TEXT);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,member TEXT,request TEXT,kind TEXT,body TEXT,envelope TEXT,UNIQUE(member,request));
  CREATE INDEX IF NOT EXISTS by_kind ON events(kind,seq);`);
+    this.ctx.storage.transactionSync(() => migrate(this.sql));
   }
   rows(sql, ...args) {
     return this.sql.exec(sql, ...args).toArray();
@@ -162,16 +169,20 @@ export class Project {
     this.env.SIGNING_KEY = keys.private;
     this.env.PUBLIC_KEY = keys.public;
   }
-  async addMember(name, role) {
+  async addMember(name, role, parent) {
     const id = crypto.randomUUID(),
       key = token();
-    this.sql.exec(
-      "INSERT INTO members VALUES (?,?,?,?)",
-      id,
-      name,
-      role,
-      await hash(key),
-    );
+    const keyHash = await hash(key);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT INTO members VALUES (?,?,?,?)",
+        id,
+        name,
+        role,
+        keyHash,
+      );
+      if (parent) this.sql.exec("INSERT INTO agents VALUES(?,?)", id, parent);
+    });
     return json({ id, name, role: roles[role] || "invite", token: key });
   }
   async route(req, digest, body) {
@@ -232,17 +243,65 @@ export class Project {
     const url = new URL(req.url);
     const route = req.method + " " + url.pathname;
     if (url.pathname === "/mcp") {
-      if (req.method !== "POST") fail(405, "Use POST");
       if (me.role === 3) fail(403, "Create a separate agent key");
-      return rpc(body, {
+      const sid = req.headers.get("Mcp-Session-Id");
+      const connection = sid ? this.live.get(sid, me.id) : null;
+      if (req.method === "GET" && connection)
+        return this.live.stream(sid, me.id, this.head()?.seq ?? 0);
+      if (req.method === "DELETE" && connection) {
+        this.live.close(sid);
+        return new Response(null, { status: 204 });
+      }
+      if (req.method !== "POST") fail(405, "Initialize first");
+      const reply = await rpc(body, {
         write: core.allowed(me.role, 1),
         append: (a) => this.append(me, a),
-        read: (a) => this.read(a),
+        read: (a, literal) => this.read(a, literal),
+        brief: () => brief(this),
+        connection,
       });
+      if (
+        body?.method === "initialize" &&
+        body.jsonrpc === "2.0" &&
+        body.id !== undefined &&
+        reply.status === 200
+      )
+        reply.headers.set("Mcp-Session-Id", this.live.issue(me.id));
+      return reply;
+    }
+    if (route === "GET /live")
+      return this.live.stream(
+        this.live.issue(me.id),
+        me.id,
+        this.head()?.seq ?? 0,
+        true,
+      );
+    if (route === "GET /brief") {
+      const since = url.searchParams.get("since");
+      const result = brief(
+        this,
+        since === null ? undefined : number(Number(since)),
+      );
+      if (since === null && url.searchParams.has("catalog")) {
+        result.catalog = [
+          ...this.read({ limit: 20 }),
+          ...this.read({ kind: "decision", limit: 12 }),
+        ];
+        result.catalog = [
+          ...new Map(result.catalog.map((e) => [e.seq, e])).values(),
+        ];
+      }
+      return json(result);
+    }
+    if (route === "POST /agents") {
+      if (this.rows("SELECT 1 FROM agents WHERE id=?", me.id).length)
+        fail(403, "Member access required");
+      return this.addMember(str(body?.name, 60), Math.min(me.role, 2), me.id);
     }
     if (route === "GET /info")
       return json({
         id: PROJECT_ID,
+        memoryVersion: 2,
         name: PROJECT_NAME,
         key: this.env.PUBLIC_KEY,
         me: { ...me, role: roles[me.role] },
@@ -289,11 +348,16 @@ export class Project {
       return this.addMember(str(body.name, 60), role);
     }
     if (req.method === "DELETE" && url.pathname.startsWith("/members/")) {
+      const id = url.pathname.slice(9);
+      const children = this.rows("SELECT id FROM agents WHERE parent=?", id);
       const result = this.sql.exec(
-        "UPDATE members SET role=0,keyhash=NULL WHERE id=? AND role>0",
-        url.pathname.slice(9),
+        "UPDATE members SET role=0,keyhash=NULL WHERE role>0 AND (id=? OR id IN (SELECT id FROM agents WHERE parent=?))",
+        id,
+        id,
       );
       if (!result.rowsWritten) fail(404, "Member not found");
+      this.live.revoke(id);
+      for (const agent of children) this.live.revoke(agent.id);
       return json({ revoked: true });
     }
     fail(404, "Unknown route");
@@ -304,40 +368,17 @@ export class Project {
     )[0];
     return row && JSON.parse(row.envelope);
   }
-  read({ query, kind, since, limit = 5 }) {
-    const clauses = [],
-      args = [];
-    if (query !== undefined) {
-      clauses.push("instr(lower(body),lower(?))>0");
-      args.push(str(query, 120));
-    }
-    if (kind !== undefined) {
-      if (!kinds.includes(kind)) fail(400, "Unknown kind");
-      clauses.push("kind=?");
-      args.push(kind);
-    }
-    if (since !== undefined) {
-      clauses.push("seq>?");
-      args.push(number(since));
-    }
+  read({ query, kind, since, limit = 3, seq }, literal = false) {
+    if (query !== undefined) query = str(query, 120);
+    if (kind !== undefined && !kinds.includes(kind)) fail(400, "Unknown kind");
+    if (since !== undefined) number(since);
+    if (seq !== undefined && !number(seq)) fail(400, "Invalid sequence");
     if (!number(limit, 20)) fail(400, "Invalid limit");
-    const rows = this.rows(
-      "SELECT envelope FROM events " +
-        (clauses.length ? "WHERE " + clauses.join(" AND ") : "") +
-        " ORDER BY seq " +
-        (since === undefined ? "DESC" : "ASC") +
-        " LIMIT ?",
-      ...args,
-      limit,
-    );
-    return rows.map(({ envelope }) => {
-      const { seq, author, time, kind, text } = JSON.parse(envelope);
-      return { seq, author, time, kind, text };
-    });
+    return retrieve(this, { query, kind, since, limit, seq }, literal);
   }
   async append(
     me,
-    { requestId = crypto.randomUUID(), kind = "decision", text },
+    { requestId = crypto.randomUUID(), kind = "decision", text, topic, base },
   ) {
     if (
       typeof requestId !== "string" ||
@@ -346,21 +387,51 @@ export class Project {
     )
       fail(400, "Invalid request ID or kind");
     text = str(text, 2000);
+    if (topic !== undefined) {
+      topic = str(topic, 64)
+        .normalize("NFKC")
+        .toLowerCase()
+        .replace(/\s+/g, " ");
+      if (!/^[\p{L}\p{N}._/ -]{1,64}$/u.test(topic))
+        fail(400, "Choose a short plain topic");
+      base = number(base ?? 0);
+    } else if (base !== undefined) fail(400, "Base requires topic");
     const old = this.rows(
-      "SELECT seq,kind,body FROM events WHERE member=? AND request=?",
+      "SELECT seq,kind,body,envelope FROM events WHERE member=? AND request=?",
       me.id,
       requestId,
     )[0];
     const action = core.append(
       me.role,
       !!old,
-      old?.kind === kind && old.body === text,
+      old?.kind === kind &&
+        old.body === text &&
+        JSON.parse(old.envelope).topic === topic &&
+        JSON.parse(old.envelope).base === base,
     );
     if (action === -1) fail(403, "Read-only access");
     if (action === -2) fail(409, "Request ID already used");
     if (action === 0) return { seq: old.seq, duplicate: true };
+    if (topic) {
+      const current = this.rows(
+        "SELECT e.seq,e.kind,e.body FROM current_topics c JOIN events e ON c.seq=e.seq WHERE c.topic=?",
+        topic,
+      )[0];
+      if (current?.kind === kind && current.body === text)
+        return { seq: current.seq, duplicate: true };
+      if ((current?.seq ?? 0) !== base)
+        fail(
+          409,
+          "Conflict on " +
+            topic +
+            ". Read #" +
+            (current?.seq ?? 0) +
+            " and review before replacing.",
+        );
+    }
     const head = this.head();
     const e = {
+      ...(topic ? { topic, base } : {}),
       project: this.env.PROJECT_ID,
       seq: (head?.seq ?? 0) + 1,
       prev: head?.digest ?? "",
@@ -391,15 +462,30 @@ export class Project {
     );
     e.digest = await hash(e.signature);
     await verify(core, this.verifier, e.project, head, e);
-    this.sql.exec(
-      "INSERT INTO events VALUES(?,?,?,?,?,?)",
-      e.seq,
-      me.id,
-      requestId,
-      kind,
-      text,
-      JSON.stringify(e),
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT INTO events VALUES(?,?,?,?,?,?)",
+        e.seq,
+        me.id,
+        requestId,
+        kind,
+        text,
+        JSON.stringify(e),
+      );
+      this.sql.exec(
+        "INSERT INTO memory_search(rowid,topic,body) VALUES (?,?,?)",
+        e.seq,
+        topic || "",
+        text,
+      );
+      if (topic)
+        this.sql.exec(
+          "INSERT OR REPLACE INTO current_topics VALUES (?,?)",
+          topic,
+          e.seq,
+        );
+    });
+    this.live.publish(e.seq);
     return { seq: e.seq };
   }
 }

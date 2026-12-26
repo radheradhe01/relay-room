@@ -16,9 +16,10 @@ export const message = (e) =>
       e.kind,
       e.text,
       e.time,
+      ...(e.topic !== undefined ? [e.topic, e.base] : []),
     ]),
   );
-export const kinds = ["decision", "progress", "blocker", "note"];
+export const kinds = ["decision", "progress", "blocker", "note", "handoff"];
 export const roles = ["revoked", "reader", "writer", "owner"];
 export async function verify(core, key, project, head, event) {
   const valid = await crypto.subtle.verify(
