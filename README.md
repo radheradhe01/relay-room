@@ -1,0 +1,9 @@
+# Relay room
+
+Create a room at [Relay](https://relay-rooms-1iy.pages.dev/). Copy the private pairing code and choose **Open Cloudflare**. Select your own account, connect your Git provider if asked, and paste the code into **RELAY_CODE**. After deployment click **Visit** on the primary workers.dev address in the same browser.
+
+This template deploys one Cloudflare Worker and a SQLite Durable Object in your own account. Only members with valid credentials can read room context. The Worker redirects its home page to the static Relay site with an origin-bound pairing proof. The code and owner key stay out of that redirect. The owner can invite and revoke members. Disable reusable invitations separately when removing members.
+
+Keep the code private. Never commit it or put it in a URL. The example file deliberately leaves it empty. Use a different code and Worker name for each new room. Keep the original Worker address and secret on updates.
+
+The included WASM module is built from core/lib.rs for wasm32-unknown-unknown with rustc 1.93.0. The application uses no runtime npm dependencies.
