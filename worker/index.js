@@ -11,6 +11,7 @@ import {
 } from "../web/protocol.js";
 import { brief, migrate, retrieve } from "./memory.js";
 import { Updates } from "./live.js";
+import { restore, roster, transferState } from "./transfer.js";
 import { rpc } from "./mcp.js";
 const relayOrigin = "https://relay-rooms-1iy.pages.dev";
 const core = new WebAssembly.Instance(wasm).exports;
@@ -139,6 +140,9 @@ export class Project {
     this.sql = ctx.storage.sql;
     this.sql
       .exec(`CREATE TABLE IF NOT EXISTS room(id INTEGER PRIMARY KEY,project TEXT,name TEXT,owner TEXT,origin TEXT);
+ CREATE TABLE IF NOT EXISTS transfer(id INTEGER PRIMARY KEY,manifest TEXT,complete INTEGER);
+ CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,paused INTEGER);
+ CREATE TABLE IF NOT EXISTS hosted(id TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, name TEXT, role INTEGER, keyhash TEXT UNIQUE);
  CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, public TEXT, private TEXT);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,member TEXT,request TEXT,kind TEXT,body TEXT,envelope TEXT,UNIQUE(member,request));
@@ -244,6 +248,40 @@ export class Project {
             "SELECT id,name,role FROM members WHERE keyhash=?",
             digest,
           )[0];
+    const route = req.method + " " + url.pathname;
+    const transfer = transferState(this);
+    if (route === "POST /restore") {
+      if (me?.role !== 3 || !prefix)
+        fail(403, "Restore to a new room as owner");
+      await this.signingIdentity();
+      return json(await restore(this, core, transfer, body));
+    }
+    if (transfer && !transfer.complete)
+      fail(409, "Restore in progress. Resume with the same backup.");
+    const paused = !!this.rows("SELECT paused FROM settings WHERE id=1")[0]
+      ?.paused;
+    if (route === "POST /pause" && me?.role === 3) {
+      if (typeof body?.paused !== "boolean")
+        fail(400, "Choose pause or resume");
+      this.sql.exec(
+        "INSERT OR REPLACE INTO settings VALUES(1,?)",
+        Number(body.paused),
+      );
+      if (body.paused)
+        for (const id of this.live.clients.keys()) this.live.close(id);
+      return json({ paused: body.paused });
+    }
+    if (
+      paused &&
+      (me?.role !== 3 ||
+        (req.method !== "GET" &&
+          !(
+            route === "POST /rooms" &&
+            typeof body?.id === "string" &&
+            this.rows("SELECT 1 FROM hosted WHERE id=?", body.id).length
+          )))
+    )
+      fail(423, "Sharing is paused by the owner.");
     const routePath = url.pathname;
     // Invite tokens only grant enrollment, never direct context or MCP access.
     if (me && [4, 5].includes(me.role)) {
@@ -260,7 +298,6 @@ export class Project {
       fail(401, "Invalid or revoked project key");
     await this.signingIdentity();
     const canCreateRooms = me.role === 3 && !prefix && !this.env.OWNER_HASH;
-    const route = req.method + " " + url.pathname;
     if (url.pathname === "/mcp") {
       if (me.role === 3) fail(403, "Create a separate agent key");
       const sid = req.headers.get("Mcp-Session-Id");
@@ -312,6 +349,16 @@ export class Project {
       }
       return json(result);
     }
+    if (route === "GET /backup") {
+      if (me.role !== 3) fail(403, "Owner access required");
+      return json({
+        digest: this.head()?.digest ?? "",
+        members: roster(this),
+        paused,
+      });
+    }
+    if (route === "GET /rooms" && canCreateRooms)
+      return json(this.rows("SELECT id FROM hosted").map((r) => r.id));
     if (route === "POST /rooms") {
       if (!canCreateRooms) fail(403, "Deployment owner required");
       if (typeof body?.id !== "string" || !/^([a-f0-9]{32})$/.test(body.id))
@@ -321,6 +368,7 @@ export class Project {
       const { proof } = await pairing(code, url.origin + path);
       const child = path + "." + proof;
       const { token } = await pairing(code, url.origin + child);
+      this.sql.exec("INSERT OR IGNORE INTO hosted VALUES(?)", body.id);
       return json({ path: child, token });
     }
     if (route === "POST /agents") {
@@ -332,6 +380,9 @@ export class Project {
       return json({
         id: PROJECT_ID,
         memoryVersion: 2,
+        backupVersion: 1,
+        paused,
+        lineage: transfer?.config.lineage ?? [],
         canCreateRooms,
         name: PROJECT_NAME,
         key: this.env.PUBLIC_KEY,
@@ -493,30 +544,31 @@ export class Project {
     );
     e.digest = await hash(e.signature);
     await verify(core, this.verifier, e.project, head, e);
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        "INSERT INTO events VALUES(?,?,?,?,?,?)",
-        e.seq,
-        me.id,
-        requestId,
-        kind,
-        text,
-        JSON.stringify(e),
-      );
-      this.sql.exec(
-        "INSERT INTO memory_search(rowid,topic,body) VALUES (?,?,?)",
-        e.seq,
-        topic || "",
-        text,
-      );
-      if (topic)
-        this.sql.exec(
-          "INSERT OR REPLACE INTO current_topics VALUES (?,?)",
-          topic,
-          e.seq,
-        );
-    });
+    this.ctx.storage.transactionSync(() => this.insertEvent(e));
     this.live.publish(e.seq);
     return { seq: e.seq };
+  }
+  insertEvent(e) {
+    this.sql.exec(
+      "INSERT INTO events VALUES(?,?,?,?,?,?)",
+      e.seq,
+      e.member,
+      e.id,
+      e.kind,
+      e.text,
+      JSON.stringify(e),
+    );
+    this.sql.exec(
+      "INSERT INTO memory_search(rowid,topic,body) VALUES (?,?,?)",
+      e.seq,
+      e.topic || "",
+      e.text,
+    );
+    if (e.topic)
+      this.sql.exec(
+        "INSERT OR REPLACE INTO current_topics VALUES (?,?)",
+        e.topic,
+        e.seq,
+      );
   }
 }

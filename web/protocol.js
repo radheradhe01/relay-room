@@ -40,3 +40,25 @@ export async function verify(core, key, project, head, event) {
   )
     throw Error("Signature or history mismatch. Sync paused.");
 }
+
+// Migrated history remains signed by the original room. New entries use the
+// destination key. Each range ends at an immutable sequence number.
+export function historyVerifier(core, info) {
+  const keys = new Map();
+  return async (head, event) => {
+    const authority =
+      info.lineage?.find((range) => event.seq <= range.through) ?? info;
+    if (!keys.has(authority.key))
+      keys.set(
+        authority.key,
+        await crypto.subtle.importKey(
+          "raw",
+          decode(authority.key),
+          "Ed25519",
+          false,
+          ["verify"],
+        ),
+      );
+    await verify(core, keys.get(authority.key), authority.id, head, event);
+  };
+}
