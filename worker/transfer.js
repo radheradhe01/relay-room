@@ -2,6 +2,7 @@ import { historyVerifier, hash, kinds } from "../web/protocol.js";
 const bad = (message = "Invalid restore data", status = 400) => {
   throw Object.assign(Error(message), { status });
 };
+const counter = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 const valid = (s) =>
   typeof s === "string" && s.trim().length > 0 && s.length <= 60;
 const uuid = (s) =>
@@ -34,10 +35,8 @@ export async function restore(room, core, state, body) {
       bad("Only an empty room can be restored", 409);
     if (
       !uuid(m.source) ||
-      !Number.isSafeInteger(m.events) ||
-      m.events < 0 ||
-      !Number.isSafeInteger(m.members) ||
-      m.members < 0 ||
+      !counter(m.events) ||
+      !counter(m.members) ||
       !fingerprint(m.rosterHash) ||
       !Array.isArray(m.lineage) ||
       !(m.events ? fingerprint(m.digest) : m.digest === "")
@@ -63,10 +62,14 @@ export async function restore(room, core, state, body) {
   const pos = counts();
   if (body?.finish === true) {
     if (
-      m.events !== pos.events ||
-      m.members !== pos.members ||
-      m.digest !== (room.head()?.digest ?? "") ||
-      m.rosterHash !== (await hash(JSON.stringify(roster(room))))
+      !core.restore_ready(
+        pos.events,
+        m.events,
+        pos.members,
+        m.members,
+        m.digest === (room.head()?.digest ?? ""),
+        m.rosterHash === (await hash(JSON.stringify(roster(room)))),
+      )
     )
       bad("Incomplete restore", 409);
     if (
@@ -83,9 +86,8 @@ export async function restore(room, core, state, body) {
   if (
     !["events", "members"].includes(kind) ||
     !Array.isArray(items) ||
-    !items.length ||
-    offset !== pos[kind] ||
-    offset + items.length > m[kind]
+    !counter(offset) ||
+    !core.restore_page(pos[kind], offset, items.length, m[kind])
   )
     bad("Retry from the last saved page", 409);
   if (kind === "members") {
@@ -123,8 +125,7 @@ export async function restore(room, core, state, body) {
         typeof e.id !== "string" ||
         !/^[-\w]{1,80}$/.test(e.id) ||
         !Number.isFinite(Date.parse(e.time)) ||
-        (e.topic !== undefined &&
-          (!validTopic(e.topic) || !Number.isInteger(e.base)))
+        (e.topic !== undefined && (!validTopic(e.topic) || !counter(e.base)))
       )
         bad();
       try {
@@ -138,8 +139,14 @@ export async function restore(room, core, state, body) {
       for (const e of items) {
         if (
           e.topic &&
-          (room.rows("SELECT seq FROM current_topics WHERE topic=?", e.topic)[0]
-            ?.seq ?? 0) !== e.base
+          core.revision(
+            room.rows(
+              "SELECT seq FROM current_topics WHERE topic=?",
+              e.topic,
+            )[0]?.seq ?? 0,
+            e.base,
+            0,
+          ) !== 1
         )
           bad("Topic revision mismatch");
         room.insertEvent(e);

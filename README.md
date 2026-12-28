@@ -10,4 +10,4 @@ Use **Backups & Cloudflare** in Relay to save a verified encrypted file, pause s
 
 Version 2 adds compact MCP reads, ranked local search, live change notices, revocable agent keys and conflict checks for named topics. To upgrade, update the source of your existing deployment. Preserve the Worker name, RELAY_CODE, Durable Object binding, class and migration history. The first request indexes old entries. Reopen the room in Relay and reconnect clients if prompted.
 
-The included WASM module is built from core/lib.rs for wasm32-unknown-unknown with rustc 1.93.0. The application uses no runtime npm dependencies.
+The included web/core.wasm module is built from core/blood with Blood 0.0.25. To reproduce it, run `blood build relay.root --emit cdylib --target wasm32-unknown-unknown --release --opt z -o ../../web/core.wasm` from core/blood with Clang and wasm-ld available. The original Rust source is kept for historical reference. Crypto operations use Web Crypto. The application uses no runtime npm dependencies.

@@ -29,6 +29,9 @@ export async function verify(core, key, project, head, event) {
     message(event),
   );
   if (
+    !Number.isInteger(event.seq) ||
+    event.seq < 1 ||
+    event.seq > 0xffffffff ||
     !core.transition(
       head?.seq ?? 0,
       event.seq,

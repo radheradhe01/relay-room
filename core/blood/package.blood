@@ -1,0 +1,8 @@
+Package {
+    name: "relay-core"
+    version: "1.0.0"
+    entry: "relay.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["allowed", "transition", "append", "revision", "rank", "context", "restore_page", "restore_ready", "page_fits", "relay_root"] }
+}

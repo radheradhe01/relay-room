@@ -1,5 +1,5 @@
 import { pairing } from "../web/pair.js";
-import wasm from "../web/core.wasm";
+import { core } from "./engine.js";
 import {
   encode,
   decode,
@@ -14,7 +14,7 @@ import { Updates } from "./live.js";
 import { restore, roster, transferState } from "./transfer.js";
 import { rpc } from "./mcp.js";
 const relayOrigin = "https://relay-rooms-1iy.pages.dev";
-const core = new WebAssembly.Instance(wasm).exports;
+
 const fail = (status, message) => {
   throw Object.assign(Error(message), { status });
 };
@@ -381,6 +381,7 @@ export class Project {
         id: PROJECT_ID,
         memoryVersion: 2,
         backupVersion: 1,
+        engine: core.relay_root ? "blood" : "compat",
         paused,
         lineage: transfer?.config.lineage ?? [],
         canCreateRooms,
@@ -499,9 +500,13 @@ export class Project {
         "SELECT e.seq,e.kind,e.body FROM current_topics c JOIN events e ON c.seq=e.seq WHERE c.topic=?",
         topic,
       )[0];
-      if (current?.kind === kind && current.body === text)
-        return { seq: current.seq, duplicate: true };
-      if ((current?.seq ?? 0) !== base)
+      const change = core.revision(
+        current?.seq ?? 0,
+        base,
+        current?.kind === kind && current.body === text,
+      );
+      if (change === 0) return { seq: current.seq, duplicate: true };
+      if (change < 0)
         fail(
           409,
           "Conflict on " +

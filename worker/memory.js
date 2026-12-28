@@ -1,3 +1,4 @@
+import { core } from "./engine.js";
 // Full text lookup is local to the room. No embeddings, API calls or model runs.
 export function migrate(sql) {
   sql.exec(`CREATE TABLE IF NOT EXISTS current_topics(topic TEXT PRIMARY KEY,seq INTEGER UNIQUE);
@@ -97,12 +98,14 @@ export function retrieve(room, { query, kind, since, limit, seq }, literal) {
     since !== undefined
       ? "e.seq ASC"
       : rank
-        ? "bm25(memory_search,5,1),e.seq DESC"
+        ? "bm25(memory_search,?,?),e.seq DESC"
         : "e.seq DESC";
   const from =
     match && !literal
       ? "memory_search JOIN events e ON e.seq=memory_search.rowid"
       : "events e";
+  // Reuse the same topic/body weighting as the local prompt matcher.
+  if (rank) params.push(core.rank(1, 0), core.rank(0, 1));
   const rows = room.rows(
     "SELECT e.envelope FROM " +
       from +
@@ -129,10 +132,10 @@ export function brief(room, since) {
     recent[0],
     room.read({ kind: "blocker", limit: 1 })[0],
     room.read({ kind: "decision", limit: 1 })[0],
-    ...recent,
+    recent[1],
+    recent[2],
   ];
-  const items = [
-    ...new Map(picks.filter(Boolean).map((e) => [e.seq, e])).values(),
-  ].slice(0, 3);
+  const mask = core.context(...picks.map((e) => e?.seq ?? 0));
+  const items = picks.filter((_, i) => mask & (1 << i));
   return { head, next: head, items };
 }
